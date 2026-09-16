@@ -1,0 +1,155 @@
+#!/usr/bin/env node
+// claude-src: dump the installed Claude Code CLI binary as readable source.
+import { existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { zstdDecompressSync } from 'node:zlib';
+import { homedir } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const VERSIONS_DIR = join(homedir(), '.local', 'share', 'claude', 'versions');
+const OUT_ROOT = join(ROOT, 'out');
+
+const { extract, writeModules } = await import(join(ROOT, 'lib', 'extract.js'));
+// format.js is loaded lazily so --no-format works without esbuild installed
+
+const usage = `usage:
+  claude-src [<version>|<path-to-binary>] [--out DIR] [--no-format] [--prettier] [--force]
+  claude-src list
+  claude-src diff <v1> <v2> [--stat] [--all]   # --all includes chunk-*.js (content-hashed names, churn every release)
+
+Default version is the one ~/.local/bin/claude points at.
+Output: ${OUT_ROOT}/<version>/{raw,src,manifest.json}`;
+
+const args = process.argv.slice(2);
+const flags = new Set(args.filter((a) => a.startsWith('--') && !a.includes('=')));
+const opt = (name) => {
+  const i = args.indexOf(name);
+  return i >= 0 ? args[i + 1] : undefined;
+};
+const positional = args.filter((a, i) => !a.startsWith('--') && args[i - 1] !== '--out');
+
+function installedVersions() {
+  if (!existsSync(VERSIONS_DIR)) return [];
+  return readdirSync(VERSIONS_DIR)
+    .filter((f) => /^\d+\.\d+\.\d+/.test(f))
+    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+}
+
+function currentVersion() {
+  try {
+    const target = readlinkSync(join(homedir(), '.local', 'bin', 'claude'));
+    return basename(target);
+  } catch {
+    const v = installedVersions();
+    return v[v.length - 1];
+  }
+}
+
+function resolveBinary(spec) {
+  if (!spec) spec = currentVersion();
+  if (!spec) throw new Error('no installed Claude Code version found');
+  if (existsSync(spec) && statSync(spec).isFile()) return { version: basename(spec), path: resolve(spec) };
+  const p = join(VERSIONS_DIR, spec);
+  if (existsSync(p)) return { version: spec, path: p };
+  throw new Error(`version ${spec} not found in ${VERSIONS_DIR} (installed: ${installedVersions().join(', ') || 'none'})`);
+}
+
+async function dump(spec, { out, format = true, prettier = false, force = false } = {}) {
+  const { version, path } = resolveBinary(spec);
+  const outDir = out ?? join(OUT_ROOT, version);
+  const manifestPath = join(outDir, 'manifest.json');
+  if (existsSync(manifestPath) && !force) {
+    console.error(`${version}: already dumped at ${outDir} (use --force to redo)`);
+    return outDir;
+  }
+  rmSync(outDir, { recursive: true, force: true });
+  mkdirSync(outDir, { recursive: true });
+
+  const t0 = Date.now();
+  console.error(`${version}: extracting ${path}`);
+  const result = await extract(path);
+  const rawDir = join(outDir, 'raw');
+  const written = await writeModules(result, rawDir);
+  const entry = result.modules.find((m) => m.name === result.entryPoint);
+  const tExtract = Date.now() - t0;
+  console.error(`  ${result.modules.length} modules, entry ${result.entryPoint} (${(entry.size / 1e6).toFixed(1)} MB) in ${tExtract} ms`);
+
+  // zstd-compressed assets (skill docs, templates) -> src/assets
+  const assetsDir = join(outDir, 'src', 'assets');
+  let assets = 0;
+  for (const w of written.filter((m) => m.name.endsWith('.zst'))) {
+    const rel = w.path.slice(rawDir.length + 1).replace(/\.zst$/, '');
+    const dst = join(assetsDir, rel);
+    mkdirSync(dirname(dst), { recursive: true });
+    writeFileSync(dst, zstdDecompressSync(readFileSync(w.path)));
+    assets++;
+  }
+  if (assets) console.error(`  ${assets} zstd assets -> ${assetsDir}`);
+
+  let formatInfo = null;
+  if (format) {
+    const srcDir = join(outDir, 'src');
+    const jsModules = written.filter((m) => m.kind === 'js');
+    console.error(`  formatting ${jsModules.length} js modules -> ${srcDir}${prettier ? ' (prettier)' : ''}`);
+    const { formatModules } = await import(join(ROOT, 'lib', 'format.js'));
+    const entryWritten = written.find((w) => w.name === result.entryPoint);
+    formatInfo = await formatModules(jsModules.map((m) => ({ name: m.path.slice(rawDir.length + 1), path: m.path })), srcDir, { prettier, entryPoint: entryWritten ? entryWritten.path.slice(rawDir.length + 1) : entry.name });
+    console.error(`  ${formatInfo.lines} lines, ${formatInfo.files} files, ${formatInfo.symbols} symbols`);
+  }
+
+  writeFileSync(
+    manifestPath,
+    JSON.stringify(
+      {
+        version,
+        binary: path,
+        bunVersion: result.bunVersion ?? null,
+        entryPoint: result.entryPoint,
+        modules: written.map(({ name, size, kind, path: p }) => ({ name, size, kind, path: p.slice(rawDir.length + 1) })),
+        format: formatInfo && { ...formatInfo, prettier },
+        dumpedAt: new Date().toISOString(),
+        ms: Date.now() - t0,
+      },
+      null,
+      2,
+    ),
+  );
+  console.error(`${version}: done -> ${outDir}`);
+  return outDir;
+}
+
+const cmd = positional[0];
+try {
+  if (flags.has('--help') || cmd === 'help') {
+    console.log(usage);
+  } else if (cmd === 'list') {
+    const cur = currentVersion();
+    for (const v of installedVersions()) {
+      const dumped = existsSync(join(OUT_ROOT, v, 'manifest.json'));
+      console.log(`${v === cur ? '*' : ' '} ${v}${dumped ? '  (dumped)' : ''}`);
+    }
+  } else if (cmd === 'diff') {
+    const [, a, b] = positional;
+    if (!a || !b) throw new Error('diff needs two versions');
+    const da = await dump(a, { force: false });
+    const db = await dump(b, { force: false });
+    const gitArgs = ['diff', '--no-index', ...(flags.has('--stat') ? ['--stat'] : []), join(da, 'src'), join(db, 'src')];
+    const r = flags.has('--all')
+      ? spawnSync('git', gitArgs, { stdio: 'inherit' })
+      : spawnSync('sh', ['-c', 'git "$@" | grep -vE "^(diff --git|index |--- |\\+\\+\\+ |@@ ).*chunk-[0-9a-z]{8}\\.js" | awk \'/^diff --git/{skip = /chunk-[0-9a-z]{8}\\.js/} !skip\'', 'sh', ...gitArgs], { stdio: 'inherit' });
+    process.exit(r.status === 1 ? 0 : r.status ?? 1);
+  } else {
+    const outDir = await dump(cmd, {
+      out: opt('--out'),
+      format: !flags.has('--no-format'),
+      prettier: flags.has('--prettier'),
+      force: flags.has('--force'),
+    });
+    console.log(outDir);
+  }
+} catch (e) {
+  console.error(`claude-src: ${e.message}`);
+  process.exit(1);
+}

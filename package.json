@@ -1,0 +1,24 @@
+{
+  "name": "claude-src",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Extract and pretty-print the source of the Claude Code CLI",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/vuon9/claude-src.git"
+  },
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "claude-src": "bin/claude-src"
+  },
+  "dependencies": {
+    "esbuild": "^0.25.0"
+  },
+  "optionalDependencies": {
+    "prettier": "^3.0.0"
+  },
+  "allowScripts": {
+    "esbuild@0.25.12": true
+  }
+}
